@@ -15,6 +15,7 @@ export interface Env {
   ADMIN_USERNAME?: string;
   ADMIN_PASSWORD?: string;
   GITHUB_TOKEN?: string;
+  CALENDAR_UPLOAD_TOKEN?: string;
 }
 
 // 创建应用

@@ -45,9 +45,9 @@ interface GitCodeContribution {
 
 // 私有热力图日历来源与结构
 type CalendarSource = "gitlab" | "codeup";
-type CalendarData = Record<string, unknown>;
+type CalendarData = Record<string, number>;
 
-interface CachedCalendars {
+interface StoredCalendars {
   data: {
     gitlab: CalendarData;
     codeup: CalendarData;
@@ -55,14 +55,14 @@ interface CachedCalendars {
   updatedAt: string;
 }
 
-const CALENDAR_SOURCES: Record<CalendarSource, string> = {
-  gitlab: "https://api.github.com/repos/Carolier2003/gitlab-heatmap/contents/data/calendar.json",
-  codeup: "https://api.github.com/repos/Carolier2003/codeup-heatmap/contents/data/calendar.json",
-};
+type CalendarValidationResult =
+  | { ok: true; data: CalendarData }
+  | { ok: false; message: string };
 
 const CALENDARS_CACHE_KEY = "contributions-calendars";
-const CALENDARS_CACHE_TTL = 60 * 60; // 1 小时
-const CALENDARS_CACHE_CONTROL = "public, max-age=3600, stale-while-revalidate=43200";
+const CALENDARS_CACHE_CONTROL = "public, max-age=300, stale-while-revalidate=3600";
+const MAX_CALENDAR_ENTRIES = 1000;
+const DATE_KEY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 
 // 创建路由
 const app = new Hono<{ Bindings: Env }>();
@@ -75,45 +75,102 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 }
 
 /**
- * 生成不包含 token 的错误摘要
+ * 判断是否为允许上传的日历来源
  */
-function sanitizeErrorMessage(reason: unknown, token: string): string {
-  const rawMessage = reason instanceof Error ? reason.message : String(reason || "Unknown error");
-  if (!token) {
-    return rawMessage;
-  }
-  return rawMessage.split(token).join("[REDACTED]");
+function isCalendarSource(value: string): value is CalendarSource {
+  return value === "gitlab" || value === "codeup";
 }
 
 /**
- * 从 GitHub Contents API 拉取私有仓库中的 data/calendar.json
+ * 常量时间字符串比较，避免鉴权 token 时序泄露
  */
-async function fetchCalendarFromGitHub(url: string, token: string): Promise<CalendarData> {
-  const response = await fetch(url, {
-    headers: {
-      Authorization: `Bearer ${token}`,
-      Accept: "application/vnd.github.raw+json",
-      "User-Agent": "kon-blog-api/1.0",
-      "X-GitHub-Api-Version": "2022-11-28",
-    },
-  });
+function constantTimeEqual(a: string, b: string): boolean {
+  const encoder = new TextEncoder();
+  const aBytes = encoder.encode(a);
+  const bBytes = encoder.encode(b);
+  if (aBytes.length !== bBytes.length) {
+    return false;
+  }
+  let diff = 0;
+  for (let i = 0; i < aBytes.length; i++) {
+    diff |= aBytes[i] ^ bBytes[i];
+  }
+  return diff === 0;
+}
 
-  if (!response.ok) {
-    throw new Error(`GitHub API error: ${response.status}`);
+/**
+ * 校验日历 JSON 数据：普通对象、条目数不超过上限、键为 YYYY-MM-DD、值为有限非负数字
+ */
+function validateCalendarData(value: unknown): CalendarValidationResult {
+  if (!isPlainObject(value)) {
+    return { ok: false, message: "Calendar payload must be a JSON object" };
   }
 
-  let data: unknown;
+  const entries = Object.entries(value);
+  if (entries.length > MAX_CALENDAR_ENTRIES) {
+    return {
+      ok: false,
+      message: `Calendar payload exceeds maximum of ${MAX_CALENDAR_ENTRIES} entries`,
+    };
+  }
+
+  const normalized: CalendarData = {};
+  for (const [date, count] of entries) {
+    if (!DATE_KEY_PATTERN.test(date)) {
+      return {
+        ok: false,
+        message: `Invalid date key: ${date}, expected YYYY-MM-DD`,
+      };
+    }
+    if (typeof count !== "number" || !Number.isFinite(count) || count < 0) {
+      return {
+        ok: false,
+        message: `Invalid count for ${date}: must be a finite non-negative number`,
+      };
+    }
+    normalized[date] = count === 0 ? 0 : count;
+  }
+
+  return { ok: true, data: normalized };
+}
+
+/**
+ * 解析并校验 KV 中存储的日历结构
+ */
+function parseStoredCalendars(raw: string | null): StoredCalendars | null {
+  if (!raw) {
+    return null;
+  }
+
+  let parsed: unknown;
   try {
-    data = await response.json();
+    parsed = JSON.parse(raw);
   } catch {
-    throw new Error("Invalid JSON response");
+    return null;
   }
 
-  if (!isPlainObject(data)) {
-    throw new Error("Calendar payload is not a JSON object");
+  if (
+    !isPlainObject(parsed) ||
+    !isPlainObject(parsed.data) ||
+    typeof parsed.updatedAt !== "string" ||
+    parsed.updatedAt.length === 0
+  ) {
+    return null;
   }
 
-  return data;
+  const gitlab = validateCalendarData(parsed.data.gitlab);
+  const codeup = validateCalendarData(parsed.data.codeup);
+  if (!gitlab.ok || !codeup.ok) {
+    return null;
+  }
+
+  return {
+    data: {
+      gitlab: gitlab.data,
+      codeup: codeup.data,
+    },
+    updatedAt: parsed.updatedAt,
+  };
 }
 
 /**
@@ -418,120 +475,171 @@ app.post("/refresh", async (c) => {
   }
 });
 
-// GET /api/contributions/calendars - 中转私有 heatmap 仓库的日历 JSON
+// GET /api/contributions/calendars - 从 KV 读取同步上传的私有热力图日历 JSON
 app.get("/calendars", async (c) => {
-  const token = c.env.GITHUB_TOKEN?.trim();
-  if (!token) {
+  c.header("Cache-Control", CALENDARS_CACHE_CONTROL);
+  c.header("Vary", "Origin");
+
+  try {
+    const raw = await c.env.VIEW_KV.get(CALENDARS_CACHE_KEY);
+    const parsed = parseStoredCalendars(raw);
+
+    if (parsed) {
+      return c.json({
+        success: true,
+        data: {
+          gitlab: parsed.data.gitlab,
+          codeup: parsed.data.codeup,
+        },
+        updatedAt: parsed.updatedAt,
+        cached: true,
+      });
+    }
+
+    if (raw !== null) {
+      console.warn("Stored calendars data is invalid, returning empty calendars");
+    }
+  } catch (error) {
+    console.warn("Failed to read calendars from KV, returning empty calendars:", error);
+  }
+
+  return c.json({
+    success: true,
+    data: {
+      gitlab: {},
+      codeup: {},
+    },
+    updatedAt: null,
+    cached: false,
+  });
+});
+
+// PUT /api/contributions/calendars/:source - 接收同步脚本上传的单来源日历 JSON 并写入 KV
+app.put("/calendars/:source", async (c) => {
+  const source = c.req.param("source");
+  if (!isCalendarSource(source)) {
     return c.json(
       {
         success: false,
-        message: "GITHUB_TOKEN not configured",
+        message: "Invalid calendar source, must be gitlab or codeup",
+      },
+      400
+    );
+  }
+
+  const expectedToken = c.env.CALENDAR_UPLOAD_TOKEN?.trim();
+  if (!expectedToken) {
+    return c.json(
+      {
+        success: false,
+        message: "CALENDAR_UPLOAD_TOKEN not configured",
       },
       500
     );
   }
 
-  // 优先尝试读取 KV 缓存
-  try {
-    const cached = await c.env.VIEW_KV.get(CALENDARS_CACHE_KEY);
-    if (cached) {
-      const parsed: unknown = JSON.parse(cached);
-      if (
-        isPlainObject(parsed) &&
-        isPlainObject(parsed.data) &&
-        isPlainObject(parsed.data.gitlab) &&
-        isPlainObject(parsed.data.codeup) &&
-        typeof parsed.updatedAt === "string"
-      ) {
-        c.header("Cache-Control", CALENDARS_CACHE_CONTROL);
-        c.header("Vary", "Origin");
-        return c.json({
-          success: true,
-          data: {
-            gitlab: parsed.data.gitlab,
-            codeup: parsed.data.codeup,
-          },
-          updatedAt: parsed.updatedAt,
-          cached: true,
-        });
-      }
-      console.warn("Cached calendars invalid, refreshing...");
-    }
-  } catch (error) {
-    console.warn("Failed to read calendars cache, refreshing...", sanitizeErrorMessage(error, token));
-  }
-
-  // 缓存未命中时并行拉取两个私有仓库的 calendar.json
-  const [gitlabResult, codeupResult] = await Promise.allSettled([
-    fetchCalendarFromGitHub(CALENDAR_SOURCES.gitlab, token),
-    fetchCalendarFromGitHub(CALENDAR_SOURCES.codeup, token),
-  ]);
-
-  const errors: Partial<Record<CalendarSource, string>> = {};
-  let gitlab: CalendarData = {};
-  let codeup: CalendarData = {};
-
-  if (gitlabResult.status === "fulfilled") {
-    gitlab = gitlabResult.value;
-  } else {
-    errors.gitlab = sanitizeErrorMessage(gitlabResult.reason, token);
-  }
-
-  if (codeupResult.status === "fulfilled") {
-    codeup = codeupResult.value;
-  } else {
-    errors.codeup = sanitizeErrorMessage(codeupResult.reason, token);
-  }
-
-  // 两个来源全部失败时返回 502
-  if (gitlabResult.status === "rejected" && codeupResult.status === "rejected") {
-    console.error("Failed to fetch both calendar sources:", errors);
+  const authHeader = c.req.header("Authorization");
+  const bearerPrefix = "Bearer ";
+  if (!authHeader || !authHeader.startsWith(bearerPrefix)) {
     return c.json(
       {
         success: false,
-        message: `Failed to fetch calendars (gitlab: ${errors.gitlab}; codeup: ${errors.codeup})`,
+        message: "Unauthorized",
       },
-      502
+      401
     );
   }
 
-  const updatedAt = new Date().toISOString();
-  const hasErrors = Object.keys(errors).length > 0;
-
-  // 单个来源失败时降级返回另一来源并跳过 KV/CDN 长缓存，避免错误空数据覆盖缓存
-  if (hasErrors) {
-    console.warn("Partial calendar fetch failure:", errors);
-    c.header("Cache-Control", "no-store");
-    c.header("Vary", "Origin");
-    return c.json({
-      success: true,
-      data: { gitlab, codeup },
-      updatedAt,
-      cached: false,
-      errors,
-    });
+  const providedToken = authHeader.slice(bearerPrefix.length);
+  if (!constantTimeEqual(providedToken, expectedToken)) {
+    return c.json(
+      {
+        success: false,
+        message: "Unauthorized",
+      },
+      401
+    );
   }
 
-  // 全部成功时写入 KV 缓存 1 小时
-  const cachePayload: CachedCalendars = {
-    data: { gitlab, codeup },
+  let body: unknown;
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json(
+      {
+        success: false,
+        message: "Invalid JSON body",
+      },
+      400
+    );
+  }
+
+  const validated = validateCalendarData(body);
+  if (!validated.ok) {
+    return c.json(
+      {
+        success: false,
+        message: validated.message,
+      },
+      400
+    );
+  }
+
+  let existingRaw: string | null;
+  try {
+    existingRaw = await c.env.VIEW_KV.get(CALENDARS_CACHE_KEY);
+  } catch (error) {
+    console.error("Failed to read existing calendars from KV:", error);
+    return c.json(
+      {
+        success: false,
+        message: "Failed to read existing calendar data",
+      },
+      500
+    );
+  }
+
+  const parsedExisting = parseStoredCalendars(existingRaw);
+  if (existingRaw !== null && !parsedExisting) {
+    console.warn("Existing calendars KV data is invalid, reinitializing...");
+  }
+
+  const nextData: StoredCalendars["data"] = {
+    gitlab: parsedExisting ? parsedExisting.data.gitlab : {},
+    codeup: parsedExisting ? parsedExisting.data.codeup : {},
+  };
+  nextData[source] = validated.data;
+
+  const updatedAt = new Date().toISOString();
+  const payload: StoredCalendars = {
+    data: nextData,
     updatedAt,
   };
+
   try {
-    await c.env.VIEW_KV.put(CALENDARS_CACHE_KEY, JSON.stringify(cachePayload), {
-      expirationTtl: CALENDARS_CACHE_TTL,
-    });
+    // 不设置 expirationTtl，保证上传后的日历数据持久保留
+    await c.env.VIEW_KV.put(CALENDARS_CACHE_KEY, JSON.stringify(payload));
   } catch (error) {
-    console.warn("Failed to write calendars cache:", sanitizeErrorMessage(error, token));
+    console.error("Failed to write calendars to KV:", error);
+    return c.json(
+      {
+        success: false,
+        message: "Failed to save calendar data",
+      },
+      500
+    );
   }
 
-  c.header("Cache-Control", CALENDARS_CACHE_CONTROL);
-  c.header("Vary", "Origin");
+  const counts = Object.values(validated.data);
+  const days = counts.length;
+  const total = counts.reduce((sum, count) => sum + count, 0);
+
   return c.json({
     success: true,
-    data: { gitlab, codeup },
+    source,
+    days,
+    total,
     updatedAt,
-    cached: false,
   });
 });
 
