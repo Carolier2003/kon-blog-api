@@ -14,6 +14,7 @@ export interface Env {
   CF_ACCOUNT_HASH?: string;
   ADMIN_USERNAME?: string;
   ADMIN_PASSWORD?: string;
+  GITHUB_TOKEN?: string;
 }
 
 // 创建应用

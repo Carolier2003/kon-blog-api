@@ -43,8 +43,78 @@ interface GitCodeContribution {
   [key: string]: unknown;
 }
 
+// 私有热力图日历来源与结构
+type CalendarSource = "gitlab" | "codeup";
+type CalendarData = Record<string, unknown>;
+
+interface CachedCalendars {
+  data: {
+    gitlab: CalendarData;
+    codeup: CalendarData;
+  };
+  updatedAt: string;
+}
+
+const CALENDAR_SOURCES: Record<CalendarSource, string> = {
+  gitlab: "https://api.github.com/repos/Carolier2003/gitlab-heatmap/contents/data/calendar.json",
+  codeup: "https://api.github.com/repos/Carolier2003/codeup-heatmap/contents/data/calendar.json",
+};
+
+const CALENDARS_CACHE_KEY = "contributions-calendars";
+const CALENDARS_CACHE_TTL = 60 * 60; // 1 小时
+const CALENDARS_CACHE_CONTROL = "public, max-age=3600, stale-while-revalidate=43200";
+
 // 创建路由
 const app = new Hono<{ Bindings: Env }>();
+
+/**
+ * 判断值是否为普通 JSON 对象
+ */
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * 生成不包含 token 的错误摘要
+ */
+function sanitizeErrorMessage(reason: unknown, token: string): string {
+  const rawMessage = reason instanceof Error ? reason.message : String(reason || "Unknown error");
+  if (!token) {
+    return rawMessage;
+  }
+  return rawMessage.split(token).join("[REDACTED]");
+}
+
+/**
+ * 从 GitHub Contents API 拉取私有仓库中的 data/calendar.json
+ */
+async function fetchCalendarFromGitHub(url: string, token: string): Promise<CalendarData> {
+  const response = await fetch(url, {
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: "application/vnd.github.raw+json",
+      "User-Agent": "kon-blog-api/1.0",
+      "X-GitHub-Api-Version": "2022-11-28",
+    },
+  });
+
+  if (!response.ok) {
+    throw new Error(`GitHub API error: ${response.status}`);
+  }
+
+  let data: unknown;
+  try {
+    data = await response.json();
+  } catch {
+    throw new Error("Invalid JSON response");
+  }
+
+  if (!isPlainObject(data)) {
+    throw new Error("Calendar payload is not a JSON object");
+  }
+
+  return data;
+}
 
 /**
  * 从 GitHub GraphQL API 获取贡献数据
@@ -346,6 +416,123 @@ app.post("/refresh", async (c) => {
       500
     );
   }
+});
+
+// GET /api/contributions/calendars - 中转私有 heatmap 仓库的日历 JSON
+app.get("/calendars", async (c) => {
+  const token = c.env.GITHUB_TOKEN?.trim();
+  if (!token) {
+    return c.json(
+      {
+        success: false,
+        message: "GITHUB_TOKEN not configured",
+      },
+      500
+    );
+  }
+
+  // 优先尝试读取 KV 缓存
+  try {
+    const cached = await c.env.VIEW_KV.get(CALENDARS_CACHE_KEY);
+    if (cached) {
+      const parsed: unknown = JSON.parse(cached);
+      if (
+        isPlainObject(parsed) &&
+        isPlainObject(parsed.data) &&
+        isPlainObject(parsed.data.gitlab) &&
+        isPlainObject(parsed.data.codeup) &&
+        typeof parsed.updatedAt === "string"
+      ) {
+        c.header("Cache-Control", CALENDARS_CACHE_CONTROL);
+        c.header("Vary", "Origin");
+        return c.json({
+          success: true,
+          data: {
+            gitlab: parsed.data.gitlab,
+            codeup: parsed.data.codeup,
+          },
+          updatedAt: parsed.updatedAt,
+          cached: true,
+        });
+      }
+      console.warn("Cached calendars invalid, refreshing...");
+    }
+  } catch (error) {
+    console.warn("Failed to read calendars cache, refreshing...", sanitizeErrorMessage(error, token));
+  }
+
+  // 缓存未命中时并行拉取两个私有仓库的 calendar.json
+  const [gitlabResult, codeupResult] = await Promise.allSettled([
+    fetchCalendarFromGitHub(CALENDAR_SOURCES.gitlab, token),
+    fetchCalendarFromGitHub(CALENDAR_SOURCES.codeup, token),
+  ]);
+
+  const errors: Partial<Record<CalendarSource, string>> = {};
+  let gitlab: CalendarData = {};
+  let codeup: CalendarData = {};
+
+  if (gitlabResult.status === "fulfilled") {
+    gitlab = gitlabResult.value;
+  } else {
+    errors.gitlab = sanitizeErrorMessage(gitlabResult.reason, token);
+  }
+
+  if (codeupResult.status === "fulfilled") {
+    codeup = codeupResult.value;
+  } else {
+    errors.codeup = sanitizeErrorMessage(codeupResult.reason, token);
+  }
+
+  // 两个来源全部失败时返回 502
+  if (gitlabResult.status === "rejected" && codeupResult.status === "rejected") {
+    console.error("Failed to fetch both calendar sources:", errors);
+    return c.json(
+      {
+        success: false,
+        message: `Failed to fetch calendars (gitlab: ${errors.gitlab}; codeup: ${errors.codeup})`,
+      },
+      502
+    );
+  }
+
+  const updatedAt = new Date().toISOString();
+  const hasErrors = Object.keys(errors).length > 0;
+
+  // 单个来源失败时降级返回另一来源并跳过 KV/CDN 长缓存，避免错误空数据覆盖缓存
+  if (hasErrors) {
+    console.warn("Partial calendar fetch failure:", errors);
+    c.header("Cache-Control", "no-store");
+    c.header("Vary", "Origin");
+    return c.json({
+      success: true,
+      data: { gitlab, codeup },
+      updatedAt,
+      cached: false,
+      errors,
+    });
+  }
+
+  // 全部成功时写入 KV 缓存 1 小时
+  const cachePayload: CachedCalendars = {
+    data: { gitlab, codeup },
+    updatedAt,
+  };
+  try {
+    await c.env.VIEW_KV.put(CALENDARS_CACHE_KEY, JSON.stringify(cachePayload), {
+      expirationTtl: CALENDARS_CACHE_TTL,
+    });
+  } catch (error) {
+    console.warn("Failed to write calendars cache:", sanitizeErrorMessage(error, token));
+  }
+
+  c.header("Cache-Control", CALENDARS_CACHE_CONTROL);
+  c.header("Vary", "Origin");
+  return c.json({
+    success: true,
+    data: { gitlab, codeup },
+    updatedAt,
+    cached: false,
+  });
 });
 
 /**
